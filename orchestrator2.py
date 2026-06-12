@@ -75,6 +75,10 @@ _data_lock                  = threading.Lock()
 _latest_accel: tuple | None = None  # (ns, x, y, z)  [g]
 _latest_quat:  tuple | None = None  # (ns, w, x, y, z, flags)
 
+# Accumulated world-frame position — updated by _handle_client, protected by _pos_lock
+_pos_lock = threading.Lock()
+_pos: list[float] = [0.0, 0.0, 0.0]  # [x, y, z] in metres
+
 # Async write queue — socket receiver puts CSV rows here; _file_writer_thread drains it.
 # maxsize=10_000 ≈ 50 s of data at 200 msg/s; put_nowait drops rather than blocks on overflow.
 _write_queue: queue.Queue = queue.Queue(maxsize=10_000)
@@ -184,10 +188,21 @@ def _obd_reader_thread(port: str | None, baudrate: int) -> None:
 
         try:
             resp = conn.query(obd.commands.SPEED, force=True)
+            speed_to_write: float | None = None
             with _obd_speed_lock:
                 if not resp.is_null():
                     _obd_speed_ms = float(resp.value.to("m/s").magnitude)
+                    speed_to_write = _obd_speed_ms
                 # respuesta nula → conserva el último valor válido
+
+            if speed_to_write is not None:
+                ts_ns = time.time_ns()
+                try:
+                    _write_queue.put_nowait(
+                        f"{ts_ns},obd,{speed_to_write:.8f},0.00000000,0.00000000,0.00000000,0\n"
+                    )
+                except queue.Full:
+                    log.warning("Cola de escritura llena — muestra OBD descartada")
         except Exception as exc:
             log.warning("OBD: error de lectura: %s — reconectando", exc)
             try:
@@ -255,9 +270,10 @@ def _file_writer_thread(filepath: str) -> None:
 
     CSV columns:
         timestamp_ns : device reference time [nanoseconds]
-        type         : "accel" or "quat"
+        type         : "accel" | "quat" | "obd" | "pose"
         f0..f3       : accel→[x,y,z,0]  |  quat→[w,x,y,z]
-        flags        : valid_flags (quat) or 0 (accel)
+                       obd→[speed_ms,0,0,0]  |  pose→[x,y,z,0]  (world frame, metres)
+        flags        : valid_flags (quat) or 0 for all other types
     """
     log.info("Escritor de datos iniciado → %s", filepath)
     written = 0
@@ -332,10 +348,21 @@ def _handle_client(conn: socket.socket, addr: tuple) -> None:
                             dx, dy, dz = integrate_orientation_velocity(
                                 (v0, v1, v2, v3), speed, dt_s
                             )
+                            with _pos_lock:
+                                _pos[0] += dx
+                                _pos[1] += dy
+                                _pos[2] += dz
+                                px, py, pz = _pos[0], _pos[1], _pos[2]
                             log.info(
-                                "Δpose  dt=%.4fs  v=%.2f m/s  Δ=(%.5f, %.5f, %.5f) m",
-                                dt_s, speed, dx, dy, dz,
+                                "Δpose  dt=%.4fs  v=%.2f m/s  Δ=(%.5f, %.5f, %.5f) m  pos=(%.3f, %.3f, %.3f) m",
+                                dt_s, speed, dx, dy, dz, px, py, pz,
                             )
+                            try:
+                                _write_queue.put_nowait(
+                                    f"{ns},pose,{px:.8f},{py:.8f},{pz:.8f},0.00000000,0\n"
+                                )
+                            except queue.Full:
+                                log.warning("Cola de escritura llena — pose descartada")
 
                         prev_quat_ns = ns
 
